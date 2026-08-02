@@ -84,6 +84,7 @@ try:
         list_reviews as _wr_list_reviews,
         list_bookmarks as _wr_list_bms,
         list_bookshelf as _wr_list_shelf,
+        fetch_chapter_infos as _wr_chapter_infos,
     )
     _WR_OK = True
 except Exception as e:
@@ -597,16 +598,64 @@ def reading_list_books() -> dict:
 
 @mcp.tool()
 def reading_get_book(book: str) -> dict:
-    """List chapters + progress for one book."""
+    """List chapters + progress for one book. `book` is a plain name (manual
+    reading_save_chapter saves) or a weread/jjwxc book id (auto-fetched chapters,
+    stored under reading:book:<source>:<id>:ch:<uid>)."""
     data = _load_all()
     safe = re.sub(r"[^\w一-鿿\-]", "_", book).strip("_")
-    chap_keys = sorted(k for k in data if k.startswith(f"reading:{safe}:ch:"))
+    rid = re.escape(_resolve_weread_book_id(book))
+    auto_re = re.compile(rf"^reading:book:[^:]+:{rid}:ch:")
+    chap_keys = sorted(k for k in data
+                       if k.startswith(f"reading:{safe}:ch:") or auto_re.match(k))
     progress = data.get(f"reading:{safe}:progress", "")
+    if not progress:
+        prog_re = re.compile(rf"^reading:book:[^:]+:{rid}:progress$")
+        for k in data:
+            if prog_re.match(k):
+                progress = data[k]
+                break
     return {
         "book": book,
         "chapters": chap_keys,
         "chapter_count": len(chap_keys),
         "progress": progress,
+    }
+
+
+@mcp.tool()
+def reading_get_chapter(key: str, offset: int = 0, max_chars: int = 4000) -> dict:
+    """Return the cached full text of a chapter, paginated. `key` comes from
+    reading_get_book chapters[] or fetch_chapter's saved_to
+    (e.g. reading:book:weread:22946457:ch:23). Long chapters: page with
+    offset/next_offset until has_more is false. Default 4000 chars/slice to
+    keep token cost low — raise max_chars only when you truly need more."""
+    data = _load_all()
+    raw = data.get(key)
+    if raw is None:
+        return {"error": f"key not found: {key}"}
+    text = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
+    title = ""
+    if isinstance(text, str) and text.lstrip().startswith("{"):
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict) and "text" in obj:
+                title = obj.get("title", "")
+                text = obj["text"]
+        except Exception:
+            pass
+    total = len(text)
+    offset = max(0, int(offset))
+    chunk = text[offset:offset + max(1, int(max_chars))]
+    end = offset + len(chunk)
+    return {
+        "key": key,
+        "title": title,
+        "total_chars": total,
+        "offset": offset,
+        "returned_chars": len(chunk),
+        "has_more": end < total,
+        "next_offset": end if end < total else None,
+        "text": chunk,
     }
 
 
@@ -762,6 +811,36 @@ def _wr_run(coro):
     return _wr_asyncio.run(coro)
 
 
+_BOOK_NAME_CACHE_KEY = "_system:weread_book_ids"
+
+
+def _resolve_weread_book_id(book: str) -> str:
+    """Accept a book title or bookId; return the bookId. Titles are resolved
+    via the bookshelf and cached under _system:weread_book_ids. Id-looking
+    input (numeric or long alnum hash) passes through untouched."""
+    b = str(book).strip()
+    if re.fullmatch(r"\d+", b) or re.fullmatch(r"[0-9a-zA-Z_]{10,}", b):
+        return b
+    data = _load_all()
+    try:
+        cache = json.loads(data.get(_BOOK_NAME_CACHE_KEY, "{}"))
+    except Exception:
+        cache = {}
+    if b not in cache and _WR_OK:
+        shelf = _wr_run(_wr_list_shelf(WEREAD_STATE_PATH))
+        for it in (shelf.get("books", []) if isinstance(shelf, dict) else []):
+            title, bid = it.get("title"), it.get("bookId")
+            if title and bid:
+                cache[title] = str(bid)
+        _save_key(_BOOK_NAME_CACHE_KEY, json.dumps(cache, ensure_ascii=False))
+    if b in cache:
+        return cache[b]
+    for title, bid in cache.items():
+        if b in title or title in b:
+            return bid
+    return b
+
+
 @mcp.tool()
 def reading_weread_list_bookshelf() -> str:
     """List the user's entire weread bookshelf (books + reading progress)."""
@@ -798,7 +877,23 @@ def reading_weread_fetch_toc(book_id: str) -> str:
     """
     if not _WR_OK:
         return json.dumps({"error": "weread module not loaded"}, ensure_ascii=False)
-    data = _wr_run(_wr_toc(WEREAD_STATE_PATH, book_id))
+    book_id = _resolve_weread_book_id(book_id)
+    # Web API first (fast, no browser); DOM scrape only as fallback.
+    data = None
+    try:
+        api = _wr_run(_wr_chapter_infos(WEREAD_STATE_PATH, book_id))
+        for b in (api.get("data", []) if isinstance(api, dict) else []):
+            if str(b.get("bookId")) == str(book_id):
+                chs = [{"chapterUid": c.get("chapterUid"), "title": c.get("title"),
+                        "wordCount": c.get("wordCount"), "level": c.get("level")}
+                       for c in b.get("updated", [])]
+                if chs:
+                    data = {"chapters": chs, "source": "web_api_chapterInfos"}
+                break
+    except Exception:
+        pass
+    if data is None:
+        data = _wr_run(_wr_toc(WEREAD_STATE_PATH, book_id))
     key = f"reading:book:weread:{book_id}:toc"
     _save_key(key, json.dumps(data, ensure_ascii=False))
     chapters = data.get("chapters", []) if isinstance(data, dict) else []
@@ -825,7 +920,57 @@ def reading_weread_fetch_chapter(book_id: str, chapter_uid: str = "", max_pages:
     """
     if not _WR_OK:
         return json.dumps({"error": "weread module not loaded"}, ensure_ascii=False)
+    book_id = _resolve_weread_book_id(book_id)
     data = _wr_run(_wr_chap(WEREAD_STATE_PATH, book_id, chapter_uid, max_pages))
+    if data.get("paywalled"):
+        return json.dumps({
+            "error": "paywalled — 试读结束：本书需要付费会员卡才能读全文，nothing saved（续费后重试）",
+            "text_len": len(data.get("text", "")),
+            "preview": data.get("text", "")[:120],
+        }, ensure_ascii=False)
+    # Guard against landing on the wrong chapter (e.g. reader falling back to
+    # the last reading position): compare the fetched page title against the
+    # cached toc title for this uid before persisting.
+    if chapter_uid:
+        toc_raw = _load_all().get(f"reading:book:weread:{book_id}:toc")
+        expected = None
+        expected_wc = None
+        try:
+            for c in json.loads(toc_raw).get("chapters", []):
+                if str(c.get("chapterUid", c.get("chapter_uid"))) == str(chapter_uid):
+                    expected = (c.get("title") or "").strip()
+                    expected_wc = c.get("wordCount")
+                    break
+        except Exception:
+            pass
+        if expected:
+            page_title = data.get("page_title") or ""
+            segments = [s.strip() for s in page_title.split(" - ")]
+            fetched_title = (data.get("title") or "").strip()
+            if expected not in segments and expected != fetched_title:
+                return json.dumps({
+                    "error": "chapter mismatch — fetched page does not match requested chapter_uid, nothing saved",
+                    "requested_uid": chapter_uid,
+                    "expected_title": expected,
+                    "fetched_page_title": page_title,
+                    "fetched_title": fetched_title,
+                }, ensure_ascii=False)
+        # Completeness guard: a fetch that silently stopped early (pagination
+        # broken, DOM changed, undetected paywall) yields far fewer chars than
+        # the TOC's wordCount. Refuse to cache such stubs. Ratio is lenient
+        # (counting conventions differ slightly) and tiny chapters are exempt.
+        text_len = len(data.get("text", ""))
+        if (isinstance(expected_wc, int) and expected_wc >= 500
+                and text_len < expected_wc * 0.85
+                and expected_wc - text_len > 300):
+            return json.dumps({
+                "error": ("incomplete fetch — got fewer chars than the TOC wordCount, "
+                          "nothing saved（疑似翻页失效/DOM改版/付费墙漏检）"),
+                "requested_uid": chapter_uid,
+                "text_len": text_len,
+                "expected_word_count": expected_wc,
+                "preview": data.get("text", "")[:120],
+            }, ensure_ascii=False)
     key = f"reading:book:weread:{book_id}:ch:{chapter_uid or 'current'}"
     _save_key(key, json.dumps(data, ensure_ascii=False))
     return json.dumps({
@@ -844,6 +989,7 @@ def reading_weread_list_notes(book_id: str, mine: bool = True) -> str:
     """List your notes (reviews + paragraph comments) on a weread book."""
     if not _WR_OK:
         return json.dumps({"error": "weread module not loaded"}, ensure_ascii=False)
+    book_id = _resolve_weread_book_id(book_id)
     data = _wr_run(_wr_list_reviews(WEREAD_STATE_PATH, book_id, mine=mine))
     reviews = data.get("reviews", []) if isinstance(data, dict) else []
     out = {
@@ -867,22 +1013,28 @@ def reading_weread_list_highlights(book_id: str) -> str:
     """List your highlights on a weread book (read-only)."""
     if not _WR_OK:
         return json.dumps({"error": "weread module not loaded"}, ensure_ascii=False)
+    book_id = _resolve_weread_book_id(book_id)
     data = _wr_run(_wr_list_bms(WEREAD_STATE_PATH, book_id))
     return json.dumps(data, ensure_ascii=False)
 
 
 @mcp.tool()
 def reading_weread_add_note(book_id: str, chapter_uid: int, content: str,
-                            range_str: str = "", is_private: bool = False) -> str:
+                            range_str: str = "", is_private: bool = False,
+                            mark_text: str = "") -> str:
     """Add a note/review to a weread chapter. The user sees it in their app's
     "My Notes" section. This is the core of the co-reading loop.
 
     range_str="" → chapter-level note. range_str="1234-1256" → anchored to a span.
+    mark_text: the quoted source text the range covers — required for the app
+    to render the anchored quote card; pass it whenever range_str is set.
     """
     if not _WR_OK:
         return json.dumps({"error": "weread module not loaded"}, ensure_ascii=False)
+    book_id = _resolve_weread_book_id(book_id)
     data = _wr_run(_wr_add_review(WEREAD_STATE_PATH, book_id, chapter_uid, content,
-                                   range_str if range_str else None, is_private))
+                                   range_str if range_str else None, is_private,
+                                   mark_text if mark_text else None))
     return json.dumps(data, ensure_ascii=False)
 
 
