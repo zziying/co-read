@@ -200,23 +200,43 @@ def _encode_book_id(book_id: str) -> str:
     return book_id
 
 
-def _encode_chapter_uid(uid: str | int) -> str:
-    uid_s = str(uid)
-    if uid_s.lstrip("-").isdigit():
-        n = int(uid_s)
-        if n < 0:
-            n = n & 0xFFFFFFFF
-        return hex(n)[2:]
+def _weread_url_hash(raw_id: str) -> str:
+    """WeRead's frontend id→URL-fragment transform (same for bookId and chapterUid).
+
+    Port of the getUrl/getFa routine in weread's web bundle. Verified against
+    the encodeId returned by /web/book/info (book) and live reader URLs (chapter).
+    """
     import hashlib
-    return hashlib.md5(uid_s.encode()).hexdigest()[:8]
+    md5 = hashlib.md5(raw_id.encode("utf-8")).hexdigest()
+    result = md5[0:3]
+    if raw_id.isdigit():
+        chunks = [format(int(raw_id[i:i + 9]), "x") for i in range(0, len(raw_id), 9)]
+        result += "3"
+    else:
+        chunks = ["".join(format(ord(c), "x") for c in raw_id)]
+        result += "4"
+    result += "2" + md5[-2:]
+    for j, chunk in enumerate(chunks):
+        result += format(len(chunk), "x").zfill(2) + chunk
+        if j < len(chunks) - 1:
+            result += "g"
+    if len(result) < 20:
+        result += md5[0:20 - len(result)]
+    result += hashlib.md5(result.encode("utf-8")).hexdigest()[0:3]
+    return result
+
+
+def _encode_chapter_uid(uid: str | int) -> str:
+    return _weread_url_hash(str(uid))
 
 
 def _reader_url(book_id: str, chapter_uid: str | int | None) -> str:
     enc = _encode_book_id(book_id)
-    # Empty chapter_uid: don't append k<...> segment → weread auto-redirects to
-    # the user's last reading position or chapter 1.
     if chapter_uid is None or chapter_uid == "" or str(chapter_uid).strip() == "":
         return f"https://weread.qq.com/web/reader/{enc}"
+    # The k-suffix must be the hashed chapterUid — a ?chapterUid= query param is
+    # ignored by the reader (it silently opens the last reading position), and a
+    # plain-hex k-suffix 404s.
     return f"https://weread.qq.com/web/reader/{enc}k{_encode_chapter_uid(chapter_uid)}"
 
 
@@ -391,6 +411,22 @@ def _extract_chapter_title(html: str) -> str | None:
     return m.group(1).strip() if m else None
 
 
+def _chapter_from_doc_title(doc_title):
+    """Parse current chapter name from WeRead's document.title.
+
+    Tab title is `<book> - <chapter> - <author> - 微信读书`, e.g.
+    '围城 - 序 - 钱钟书 - 微信读书' -> '序'. Stable across WeRead frontend
+    redesigns (unlike the in-DOM chapterTitle marker, which disappeared), so
+    it's the reliable cross-chapter boundary. None if shape doesn't match.
+    """
+    if not doc_title:
+        return None
+    parts = [p.strip() for p in doc_title.split(" - ")]
+    if len(parts) >= 4 and parts[-1] == "微信读书":
+        return parts[1]
+    return None
+
+
 async def fetch_chapter(state_path: str, book_id: str, chapter_uid: str,
                         max_pages: int = 200) -> dict:
     """Fetch one complete chapter (across multiple sections).
@@ -415,6 +451,8 @@ async def fetch_chapter(state_path: str, book_id: str, chapter_uid: str,
         page_title = await page.evaluate(
             "() => document.querySelector('.readerTopBar h1')?.innerText || document.title"
         )
+
+        init_chap = _chapter_from_doc_title(page_title)
 
         seen_hashes: set[int] = set()
         chapter_nums_seen: list[int] = []
@@ -470,9 +508,16 @@ async def fetch_chapter(state_path: str, book_id: str, chapter_uid: str,
                             idle_count = 0
                     except Exception:
                         pass
-                # "End of book" banner — stop
+                # "End of book" banner — stop. The ending node is now always
+                # present in the DOM (0x0, hidden), so existence alone is a
+                # false signal: require it to be actually visible in viewport.
                 ending = await page.evaluate(
-                    "() => !!document.querySelector('.readerFooter_ending_finish, .readerFooter_ending')"
+                    """() => {
+                        const el = document.querySelector('.readerFooter_ending_finish, .readerFooter_ending');
+                        if (!el) return false;
+                        const r = el.getBoundingClientRect();
+                        return r.height > 0 && r.width > 0 && r.top < innerHeight && r.bottom > 0;
+                    }"""
                 )
                 if ending:
                     book_ended = True
@@ -481,6 +526,20 @@ async def fetch_chapter(state_path: str, book_id: str, chapter_uid: str,
                     break
                 continue
             idle_count = 0
+
+            # Cross-chapter detection (primary): document.title changed.
+            # WeRead dropped the in-DOM chapterTitle marker, so the numeric
+            # detector below no longer fires for books like 围城 (序/一/二).
+            # The tab title is the stable signal: discard this drain's
+            # spillover captures and stop before we swallow the next chapter.
+            cur_chap = _chapter_from_doc_title(
+                await page.evaluate("() => document.title")
+            )
+            if init_chap and cur_chap and cur_chap != init_chap:
+                if new > 0:
+                    captured_pages = captured_pages[:-new]
+                crossed_chapter = True
+                break
 
             # Cross-chapter detection: main chapter number changed
             unique_nums = sorted(set(n for n in chapter_nums_seen if n is not None))
@@ -496,6 +555,15 @@ async def fetch_chapter(state_path: str, book_id: str, chapter_uid: str,
                     section_titles_seen = section_titles_seen[:cut_idx]
                 crossed_chapter = True
                 break
+
+        # Paywall: books gated behind 付费会员卡 render a "试读结束" page and
+        # only serve a tiny preview — flag it so callers don't cache the stub.
+        paywalled = await page.evaluate(
+            """() => {
+                const t = (document.body && document.body.innerText) || '';
+                return t.includes('试读结束') || t.includes('本书为付费会员卡可读');
+            }"""
+        )
 
         await _save_state_if_changed(ctx, state_path)
         await ctx.close()
@@ -516,7 +584,10 @@ async def fetch_chapter(state_path: str, book_id: str, chapter_uid: str,
     text = re.sub(r"[ \t]+", "", text)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
 
-    chapter_title = section_titles_seen[0] if section_titles_seen else page_title
+    chapter_title = (
+        section_titles_seen[0] if section_titles_seen
+        else _chapter_from_doc_title(page_title) or page_title
+    )
 
     return {
         "book_id": book_id,
@@ -528,6 +599,7 @@ async def fetch_chapter(state_path: str, book_id: str, chapter_uid: str,
         "section_titles": section_titles_seen,
         "crossed_chapter": crossed_chapter,
         "book_ended": book_ended,
+        "paywalled": paywalled,
         "captured_at": int(time.time()),
     }
 
