@@ -15,11 +15,15 @@ Endpoints reverse-engineered via probe:
   GET  /web/shelf/sync           ?synckey=0
 
 Cookie lifecycle:
-  wr_skey has ~48h server-side lifetime, but weread JS silently rotates it
-  in the browser (no Set-Cookie response header). Any plain-httpx client dies
-  after ~48h. `_ensure_fresh_cookies` opens a headless Chromium when the state
-  file is more than 6h old, lets weread JS rotate cookies, and saves them back.
-  Result: session stays alive indefinitely with no manual re-login.
+  wr_skey has ~48h server-side lifetime. Renewal order everywhere:
+  1. `renew_skey_via_rt` — POST /web/login/renewal, trades the long-lived
+     wr_rt for a fresh wr_skey. No browser, ~100ms.
+  2. Fallback: headless Chromium visits the shelf and lets weread JS rotate
+     cookies. Guarded: if the page comes back logged-out, the previous state
+     file is restored so a still-alive wr_rt is never wiped.
+  Call renew_skey_via_rt on a timer (cron/launchd, e.g. every 2h) and wr_skey
+  never ages out. If wr_rt itself dies (server-side kick), re-login via
+  tools/qr_login.py.
 """
 from __future__ import annotations
 
@@ -54,12 +58,79 @@ def _state_age_hours(state_path: str) -> float:
         return 999.0
 
 
+# The login trio. A state file missing any of these is a logged-out husk
+# (wr_name/wr_avatar survive logout) and must never overwrite a live one.
+_LOGIN_COOKIES = ("wr_vid", "wr_skey", "wr_rt")
+
+
+def _has_login_trio(state: dict) -> bool:
+    names = {c.get("name") for c in state.get("cookies", [])}
+    return all(k in names for k in _LOGIN_COOKIES)
+
+
+def _atomic_write_state(state_path: str, state: dict) -> None:
+    tmp = f"{state_path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, state_path)
+
+
+async def renew_skey_via_rt(state_path: str) -> bool:
+    """POST /web/login/renewal: trade the long-lived wr_rt for a fresh wr_skey.
+    No browser, ~100ms. Merges any Set-Cookie values back into the state file
+    (atomically). Returns True iff a new wr_skey was issued."""
+    try:
+        state = json.loads(Path(state_path).read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    cookies = {c["name"]: c["value"] for c in state.get("cookies", [])}
+    if not (cookies.get("wr_vid") and cookies.get("wr_rt")):
+        return False
+    async with httpx.AsyncClient(
+        cookies={k: v for k, v in cookies.items() if k.startswith("wr_")},
+        headers={"User-Agent": UA, "Referer": f"{WEREAD_HOME}/",
+                 "Origin": WEREAD_HOME},
+        timeout=15.0,
+    ) as c:
+        try:
+            r = await c.post(f"{WEREAD_HOME}/web/login/renewal",
+                             json={"rq": "%2Fweb%2Fshelf"})
+        except Exception:
+            return False
+        if r.status_code != 200 or not r.cookies.get("wr_skey"):
+            return False
+        issued = {ck.name: ck.value for ck in r.cookies.jar if ck.value}
+    by_name = {c["name"]: c for c in state.get("cookies", [])}
+    for name, value in issued.items():
+        if name in by_name:
+            by_name[name]["value"] = value
+        else:
+            state["cookies"].append({
+                "name": name, "value": value, "domain": ".weread.qq.com",
+                "path": "/", "expires": -1, "httpOnly": False,
+                "secure": False, "sameSite": "Lax",
+            })
+    _atomic_write_state(state_path, state)
+    return True
+
+
 async def _refresh_cookies_via_browser(state_path: str) -> None:
-    """Open headless Chromium, visit shelf, let JS rotate wr_skey, save back."""
+    """Open headless Chromium, visit shelf, let JS rotate wr_skey, save back.
+    If the session is dead server-side the page loads logged-out and
+    storage_state would persist a husk, wiping a possibly-still-alive wr_rt —
+    in that case restore the previous file and raise instead."""
     if WEREAD_MODULE_DIR not in sys.path:
         sys.path.insert(0, WEREAD_MODULE_DIR)
     from weread_fetch import _new_context
     from playwright.async_api import async_playwright
+
+    try:
+        prev_raw = Path(state_path).read_text(encoding="utf-8")
+        prev_had_trio = _has_login_trio(json.loads(prev_raw))
+    except Exception:
+        prev_raw, prev_had_trio = None, False
 
     async with async_playwright() as pw:
         ctx = await _new_context(pw, state_path=state_path, headless=True)
@@ -72,12 +143,25 @@ async def _refresh_cookies_via_browser(state_path: str) -> None:
         finally:
             await ctx.close()
 
+    if prev_had_trio and prev_raw is not None:
+        try:
+            new_state = json.loads(Path(state_path).read_text(encoding="utf-8"))
+        except Exception:
+            new_state = {}
+        if not _has_login_trio(new_state):
+            Path(state_path).write_text(prev_raw, encoding="utf-8")
+            raise RuntimeError(
+                "browser refresh returned a logged-out state; "
+                "previous state restored (wr_rt may still be renewable)")
+
 
 async def _ensure_fresh_cookies(state_path: str) -> dict[str, str]:
-    """Lazy refresh: skip if state file < 6h old; else open browser + save."""
+    """Lazy refresh: skip if state file < 6h old; else renew via wr_rt
+    (cheap), falling back to a browser rotation."""
     if _state_age_hours(state_path) > _REFRESH_AFTER_HOURS:
         try:
-            await _refresh_cookies_via_browser(state_path)
+            if not await renew_skey_via_rt(state_path):
+                await _refresh_cookies_via_browser(state_path)
         except Exception:
             pass
     return _load_cookies(state_path)
@@ -105,6 +189,40 @@ async def _client(state_path: str) -> httpx.AsyncClient:
     )
 
 
+async def _api(state_path: str, method: str, path: str, *, _retried: bool = False, **kw) -> dict:
+    """One HTTP round-trip with -2012 self-heal: 登录超时 → force browser cookie
+    rotation (bypassing the 6h lazy gate) → retry once. A fresh-login wr_skey can
+    die within hours while the state file is still "young", so the lazy gate alone
+    refuses to refresh exactly when it's needed most. Still -2012 after retry means
+    the session is truly dead (server kicked it) — re-login via QR is required.
+    """
+    async with await _client(state_path) as c:
+        r = await (c.get(f"{WEREAD_HOME}{path}", **kw) if method == "GET"
+                   else c.post(f"{WEREAD_HOME}{path}", **kw))
+        try:
+            data = r.json()
+        except Exception:
+            return {"error": f"http_{r.status_code}", "body": r.text[:300]}
+    if isinstance(data, dict) and data.get("errCode") == -2012 and not _retried:
+        try:
+            if not await renew_skey_via_rt(state_path):
+                await _refresh_cookies_via_browser(state_path)
+        except Exception:
+            return data
+        return await _api(state_path, method, path, _retried=True, **kw)
+    return data
+
+
+# ───────────────────────── chapter infos (TOC via web API) ───────────────
+
+async def fetch_chapter_infos(state_path: str, book_id: str) -> dict:
+    """Chapter list via POST /web/book/chapterInfos — no browser needed.
+    Returns the raw API response: {"data": [{"bookId", "updated": [{chapterUid,
+    title, wordCount, level, ...}]}]}."""
+    payload = {"bookIds": [str(book_id)], "synckeys": [0]}
+    return await _api(state_path, "POST", "/web/book/chapterInfos", json=payload)
+
+
 # ───────────────────────── reviews (notes / book review) ─────────────────
 
 async def add_review(
@@ -114,9 +232,12 @@ async def add_review(
     content: str,
     range_str: str | None = None,
     is_private: bool = False,
+    abstract: str | None = None,
 ) -> dict:
     """Add a review/note. `content` is the comment text.
     `range_str="100-110"` anchors to a paragraph; None = chapter/book-level review.
+    `abstract` is the quoted source text the range covers — the reader app needs
+    it to render the anchored quote card, so pass it whenever range_str is set.
     """
     payload: dict[str, Any] = {
         "bookId": str(book_id),
@@ -126,23 +247,15 @@ async def add_review(
     }
     if range_str:
         payload["range"] = range_str
+    if abstract:
+        payload["abstract"] = abstract
     if is_private:
         payload["isPrivate"] = 1
-    async with await _client(state_path) as c:
-        r = await c.post(f"{WEREAD_HOME}/web/review/add", json=payload)
-        try:
-            return r.json()
-        except Exception:
-            return {"error": f"http_{r.status_code}", "body": r.text[:300]}
+    return await _api(state_path, "POST", "/web/review/add", json=payload)
 
 
 async def delete_review(state_path: str, review_id: str) -> dict:
-    async with await _client(state_path) as c:
-        r = await c.post(f"{WEREAD_HOME}/web/review/delete", json={"reviewId": review_id})
-        try:
-            return r.json()
-        except Exception:
-            return {"error": f"http_{r.status_code}", "body": r.text[:300]}
+    return await _api(state_path, "POST", "/web/review/delete", json={"reviewId": review_id})
 
 
 async def list_reviews(state_path: str, book_id: str, mine: bool = True) -> dict:
@@ -154,12 +267,7 @@ async def list_reviews(state_path: str, book_id: str, mine: bool = True) -> dict
         "syncKey": 0,
         "mine": 1 if mine else 0,
     }
-    async with await _client(state_path) as c:
-        r = await c.get(f"{WEREAD_HOME}/web/review/list", params=params)
-        try:
-            return r.json()
-        except Exception:
-            return {"error": f"http_{r.status_code}", "body": r.text[:300]}
+    return await _api(state_path, "GET", "/web/review/list", params=params)
 
 
 # ───────────────────────── bookmarks (highlight) ─────────────────────────
@@ -197,32 +305,17 @@ async def add_bookmark(
         "abstract": abstract or mark_text[:50],
         "type": 1,
     }
-    async with await _client(state_path) as c:
-        r = await c.post(f"{WEREAD_HOME}/web/book/addBookmark", json=payload)
-        try:
-            return r.json()
-        except Exception:
-            return {"error": f"http_{r.status_code}", "body": r.text[:300]}
+    return await _api(state_path, "POST", "/web/book/addBookmark", json=payload)
 
 
 async def delete_bookmark(state_path: str, bookmark_id: str) -> dict:
     """bookmarkId format: '{book_id}_{chapterUid}_{range}'"""
-    async with await _client(state_path) as c:
-        r = await c.post(f"{WEREAD_HOME}/web/book/removeBookmark", json={"bookmarkId": bookmark_id})
-        try:
-            return r.json()
-        except Exception:
-            return {"error": f"http_{r.status_code}", "body": r.text[:300]}
+    return await _api(state_path, "POST", "/web/book/removeBookmark", json={"bookmarkId": bookmark_id})
 
 
 async def list_bookmarks(state_path: str, book_id: str) -> dict:
-    async with await _client(state_path) as c:
-        r = await c.get(f"{WEREAD_HOME}/web/book/bookmarklist",
-                        params={"bookId": str(book_id), "syncKey": 0})
-        try:
-            return r.json()
-        except Exception:
-            return {"error": f"http_{r.status_code}", "body": r.text[:300]}
+    return await _api(state_path, "GET", "/web/book/bookmarklist",
+                      params={"bookId": str(book_id), "syncKey": 0})
 
 
 # ───────────────────────── underlines (read-only) ─────────────────────────
@@ -230,25 +323,15 @@ async def list_bookmarks(state_path: str, book_id: str) -> dict:
 async def list_underlines(state_path: str, book_id: str, chapter_uid: int) -> dict:
     """The endpoint weread uses for "popular highlights" — same source as
     bookmarklist but a different view."""
-    async with await _client(state_path) as c:
-        r = await c.get(f"{WEREAD_HOME}/web/book/underlines",
-                        params={"bookId": str(book_id), "chapterUid": int(chapter_uid)})
-        try:
-            return r.json()
-        except Exception:
-            return {"error": f"http_{r.status_code}", "body": r.text[:300]}
+    return await _api(state_path, "GET", "/web/book/underlines",
+                      params={"bookId": str(book_id), "chapterUid": int(chapter_uid)})
 
 
 # ───────────────────────── bookshelf ─────────────────────────────────────
 
 async def list_bookshelf(state_path: str) -> dict:
     """Sync the entire bookshelf. Returns ~97KB JSON with all books + progress."""
-    async with await _client(state_path) as c:
-        r = await c.get(f"{WEREAD_HOME}/web/shelf/sync", params={"synckey": 0})
-        try:
-            return r.json()
-        except Exception:
-            return {"error": f"http_{r.status_code}", "body": r.text[:300]}
+    return await _api(state_path, "GET", "/web/shelf/sync", params={"synckey": 0})
 
 
 # ───────────────────────── CLI quick test ────────────────────────────────
