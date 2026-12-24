@@ -86,6 +86,7 @@ try:
         list_bookshelf as _wr_list_shelf,
         fetch_chapter_infos as _wr_chapter_infos,
     )
+    import anchor as _wr_anchor
     _WR_OK = True
 except Exception as e:
     logger.warning(f"weread module not loaded: {e}")
@@ -1001,6 +1002,8 @@ def reading_weread_list_notes(book_id: str, mine: bool = True) -> str:
                 "chapterUid": (r.get("review", {}) or r).get("chapterUid"),
                 "createTime": (r.get("review", {}) or r).get("createTime"),
                 "range": (r.get("review", {}) or r).get("range"),
+                "anchor": "sentence" if (r.get("review", {}) or r).get("range") else "chapter",
+                "quote": ((r.get("review", {}) or r).get("abstract") or "")[:20],
             }
             for r in reviews[:50]
         ],
@@ -1018,23 +1021,62 @@ def reading_weread_list_highlights(book_id: str) -> str:
     return json.dumps(data, ensure_ascii=False)
 
 
+def _chapter_anchors(book_id: str, chapter_uid) -> tuple[dict | None, bool, str | None]:
+    """Offsets for a cached chapter → (anchors, refetched, error). Caches from
+    before 2026-12-23 have no offsets: re-fetch the chapter once (~15s)."""
+    key = f"reading:book:weread:{book_id}:ch:{chapter_uid}"
+
+    def _get():
+        try:
+            return json.loads(_load_all().get(key) or "{}").get("anchors")
+        except Exception:
+            return None
+
+    a = _get()
+    if a and a.get("runs"):
+        return a, False, None
+    res = json.loads(reading_weread_fetch_chapter(book_id, str(chapter_uid)))
+    if res.get("error"):
+        return None, True, f"re-fetch for anchoring failed: {res['error']}"
+    a = _get()
+    if not (a and a.get("runs")):
+        return None, True, "re-fetched chapter has no offsets (reader DOM changed?)"
+    return a, True, None
+
+
 @mcp.tool()
 def reading_weread_add_note(book_id: str, chapter_uid: int, content: str,
                             range_str: str = "", is_private: bool = False,
                             mark_text: str = "") -> str:
-    """Add a note/review to a weread chapter. The user sees it in their app's
-    "My Notes" section. This is the core of the co-reading loop.
+    """Add a note to a weread chapter (shows in the user's app; core of co-reading).
 
-    range_str="" → chapter-level note. range_str="1234-1256" → anchored to a span.
-    mark_text: the quoted source text the range covers — required for the app
-    to render the anchored quote card; pass it whenever range_str is set.
+    Sentence-level (preferred): pass mark_text = the quoted sentence, copied
+    from the chapter text. The server finds it in the cached chapter, computes
+    the reader range itself and uses the book's exact text as the quote card.
+    Matching ignores whitespace and full/half-width punctuation. Not found →
+    error with the closest sentences; matches several places → error with
+    contexts (quote a few more chars). Nothing is posted on error.
+    Chapter-level: omit mark_text and range_str.
+    range_str="start-end" (explicit reader offsets) overrides the lookup.
     """
     if not _WR_OK:
         return json.dumps({"error": "weread module not loaded"}, ensure_ascii=False)
     book_id = _resolve_weread_book_id(book_id)
+    anchored = None
+    if mark_text and not range_str:
+        anchors, refetched, err = _chapter_anchors(book_id, chapter_uid)
+        if err:
+            return json.dumps({"error": err, "nothing_posted": True}, ensure_ascii=False)
+        hit = _wr_anchor.locate(anchors, mark_text)
+        if "error" in hit:
+            return json.dumps({**hit, "nothing_posted": True}, ensure_ascii=False)
+        range_str, mark_text = hit["range"], hit["abstract"]
+        anchored = {"range": range_str, "quote": mark_text, "refetched": refetched}
     data = _wr_run(_wr_add_review(WEREAD_STATE_PATH, book_id, chapter_uid, content,
                                    range_str if range_str else None, is_private,
                                    mark_text if mark_text else None))
+    if anchored and isinstance(data, dict):
+        data = {**data, "anchored": anchored}
     return json.dumps(data, ensure_ascii=False)
 
 

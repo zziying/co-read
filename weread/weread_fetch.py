@@ -26,6 +26,8 @@ from typing import Any
 from bs4 import BeautifulSoup
 from playwright.async_api import async_playwright, BrowserContext, Page
 
+from anchor import build_anchors, split_chapter_files
+
 HERE = Path(__file__).parent
 INIT_SCRIPT = (HERE / "_init_script.js").read_text(encoding="utf-8")
 
@@ -568,6 +570,12 @@ async def fetch_chapter(state_path: str, book_id: str, chapter_uid: str,
         await _save_state_if_changed(ctx, state_path)
         await ctx.close()
 
+    # The title/chapterTitle detectors above miss sibling chapters that share a
+    # tab title; the reader's own offsets restarting is the reliable boundary.
+    captured_pages, cut_by_offsets = split_chapter_files(captured_pages)
+    crossed_chapter = crossed_chapter or cut_by_offsets
+    anchors = build_anchors(captured_pages)
+
     full_html = "\n".join(captured_pages)
     soup = BeautifulSoup(full_html, "lxml")
     # WeRead wraps every Chinese character in its own <span> — can't use \n as
@@ -600,6 +608,7 @@ async def fetch_chapter(state_path: str, book_id: str, chapter_uid: str,
         "crossed_chapter": crossed_chapter,
         "book_ended": book_ended,
         "paywalled": paywalled,
+        "anchors": anchors,
         "captured_at": int(time.time()),
     }
 

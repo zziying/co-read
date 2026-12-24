@@ -44,7 +44,8 @@ reading_weread_fetch_chapter(book_id="3300132552", chapter_uid="4")
 # → 开 headless Chromium 进 weread reader
 # → 点开目录侧栏 → text="第一章 人的尺度" 自动 click 跳章
 # → preRenderContent intercept 抢 weread 还没 rasterize 的 innerHTML
-# → parse 每段的 <span data-wr-co="N"> 建 paragraphs[{start, end, text}]
+# → 每个字的 <span data-wr-co="N"> 存成 anchors（run-length 偏移表，weread/anchor.py）
+# → reader 的 co 一回到前面就当进了下一章文件，截断（防兄弟章节串进来）
 # → 存到 reading:book:weread:3300132552:ch:4
 
 reading_weread_add_note(
@@ -53,8 +54,10 @@ reading_weread_add_note(
     content="🪼 海丝特那段话 —— 她在用判决塑造自己的位置",
     mark_text="海丝特交叉双臂，说：'按你办事的风格...'"
 )
-# → 内部从 cached paragraphs[] 找含 mark_text 的段
-# → 段起 char offset + mark_text 在段里的 idx = weread 真实 range
+# → 服务端在 cached anchors 里找这句（忽略空白、全/半角标点、引号方向）
+# → 首字 co ~ 末字 co+1 = weread 真实 range（end 不含）；abstract 换成书里原文
+# → 找不到：报错+最接近的 3 句；命中多处：报错+各处上下文；都不发
+# → 旧缓存没 anchors：自动重抓这章一次（~15s）
 # → range_str = "14157-14182" → POST /web/review/add
 # → weread 接受，APP "我的笔记" 立刻看到，精确锚到那句话旁边
 ```
@@ -152,7 +155,7 @@ reading_weread_add_note(
     book_id="3300132552",
     chapter_uid=4,
     content="🪼 海丝特那段话 —— 她在用判决塑造自己的位置",
-    mark_text="海丝特交叉双臂，说：'按你办事的风格...'"  # 必须跟书里那段一字不差
+    mark_text="海丝特交叉双臂，说：'按你办事的风格...'"  # 引书里的原句；空白/标点全半角不用管
 )
 
 # 删某条笔记
@@ -343,7 +346,7 @@ claude.ai / Claude Desktop / Cursor / 任何 MCP client
 
 - **weread `wr_skey` 服务端寿命 ~48 小时** —— JS 在浏览器后台静默 rotate 不走 HTTP Set-Cookie。raw httpx 永远拿不到新 token。我们的 `_ensure_fresh_cookies` 自动开 Chromium 触发 rotate + 保存回 storage_state，~5s overhead 但 6h cache
 - **weread reader URL 的 chapter encoded form 是 21 字符 hex hash**（不是 hex(uid)）—— 没法直接拼。`fetch_chapter` chapter_uid=N 时内部走"开 reader base URL → click 目录侧栏 → text=chapter_title click" workaround，~25s 一次
-- **`add_note` 的 `mark_text` 必须跟书里那段一字不差** —— 多/少标点 / 漏字 / 引号方向不一样 都会找不到段。最稳的是从 fetch_chapter 返回的 paragraphs[].text 里复制
+- **weread 的 range 不是缓存正文的下标** —— 是 reader 自己的 `data-wr-co` 偏移（跨标签/段落会跳号），拿 `text.index()` 算必歪。规则（20 条真划线验过）：span 内第 j 个字 = co+j，`\u200b` 不计，end 不含。`add_note` 只传 `mark_text` 让服务端算；`mark_text` 漏字/错字仍会找不到，看报错里的 closest 改
 - **晋江 VIP 章节有 PUA 字符反爬** —— 普通章节正常，VIP 章节抓到的会有 `‌` 等乱码字符。需要逆向 font obfuscation（没做）
 - **番茄小说网页不支持** —— 番茄主动不渲染正文（强制 APP），font obfuscation 极强。要做得逆向 APP API
 - **sentence-transformer 首次启动下 ~400MB 模型** —— 国内访问 huggingface 慢，建议用 `HF_ENDPOINT=https://hf-mirror.com` 镜像
